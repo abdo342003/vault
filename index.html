@@ -13,7 +13,7 @@ header,.row {display:flex;align-items:center;justify-content:space-between;gap:1
 header {padding:26px 0;border-bottom:1px solid #354454}
 header strong {letter-spacing:-.5px;font-size:20px}
 em {color:#71e9cb;font-style:normal}
-main {padding:clamp(28px,8vh,88px) 0}
+main {padding:clamp(22px,5vh,58px) 0}
 section {border:1px solid #354859;background:#192836;border-radius:22px;padding:clamp(20px,5vw,44px)}
 h1,h2,p {margin:0 0 16px}
 h1 {font-size:clamp(30px,5vw,44px);line-height:1.1;letter-spacing:-1.4px}
@@ -45,9 +45,22 @@ article strong {overflow-wrap:anywhere;flex:1;min-width:130px}
 #state {font-size:14px;color:#bdcddc}
 #state:before {content:"";display:inline-block;width:9px;height:9px;border-radius:50%;background:currentColor;margin-right:8px}
 #state.online {color:#71e9cb}
+#progress {display:flex;gap:6px;margin:0 0 18px;padding:0;list-style:none}
+#progress li {flex:1;border-top:3px solid #475a6d;padding-top:8px;color:#bdcddc;font-size:14px}
+#progress .done {border-color:#71e9cb;color:#71e9cb}
+#progress .failed {border-color:#ffba85;color:#ffba85}
+#report {margin:14px 0;padding:16px;background:#192836;border-radius:12px}
+#report p {margin:6px 0}
+pre {white-space:pre-wrap;overflow-wrap:anywhere;background:#0e1b25;padding:12px;border-radius:8px}
+code,pre {color:#acf2df;font-size:14px}
+#linux {margin-top:14px}
+#retry {margin-top:12px}
 </style>
 <header><strong>ESP32 Vault <em>Connect</em></strong><span id="state">Déconnecté</span></header>
 <main>
+<ol id="progress" aria-label="Étapes de connexion">
+<li>Navigateur</li><li>Port choisi</li><li>Ouverture</li><li>Réponse ESP32</li>
+</ol>
 <section id="intro">
 <div class="chip" aria-hidden="true"><b>32</b><i></i></div>
 <h1>Ouvre ton coffre USB</h1>
@@ -83,7 +96,23 @@ article strong {overflow-wrap:anywhere;flex:1;min-width:130px}
 </div>
 </section>
 <div role="status" id="notice"></div>
+<div id="report" hidden>
+<strong id="diagnosis"></strong>
+<p id="advice"></p>
+<small id="technical"></small>
+<div><button id="retry" hidden>Réessayer ce port</button></div>
+</div>
 <small>Le PIN se saisit uniquement sur la carte. Utilise un ordinateur de confiance.</small>
+<details id="linux"><summary>Parrot / Linux · Vérifier l’accès au port</summary>
+<p>Dans un terminal du PC branché, vérifie le groupe du port et les droits de ta session.</p>
+<pre>ls -l /dev/ttyUSB* /dev/ttyACM* 2&gt;/dev/null
+id -nG</pre>
+<p>Si le port appartient au groupe <code>dialout</code> et que ce groupe manque dans ta session, demande à l’administrateur de t’y ajouter. Sur ton propre PC, utilise la commande suivante puis ferme et rouvre ta session Linux.</p>
+<pre>sudo usermod -aG dialout "$USER"</pre>
+<p>Si tu as déjà les droits, cherche les applications qui utilisent le port. Remplace ttyUSB0 par le nom affiché plus haut.</p>
+<pre>fuser -v /dev/ttyUSB0</pre>
+<p>Ferme l’application concernée, puis réessaie avec un seul onglet Vault ouvert.</p>
+</details>
 <details><summary>La carte n’apparaît pas ?</summary>
 <p>Utilise Chrome ou Edge sur ordinateur. Ferme le panneau de l’extension et les moniteurs série. Vérifie le câble et les droits d’accès au port USB. Sur cette carte, le port peut s’appeler USB Serial ou CH340.</p>
 </details>
@@ -127,22 +156,39 @@ class Device {
     return result;
   }
   async send(command, startup=false) {
+    // Only the initial read-only status probe is safe to repeat during boot.
+    let retry;
+    const write = () => this.writer.write(encoder.encode("CSV " + command + "\n"));
     const timeout = setTimeout(() => {
       this.reader.cancel().catch(()=>{});
       this.writer.abort().catch(()=>{});
-    },startup ? 5000 : 12000);
+    },startup ? 8500 : 12000);
     try {
-      await this.writer.write(encoder.encode("CSV " + command + "\n"));
+      await write();
+      if (startup && command === "STATUS") {
+        retry = setTimeout(() => {
+          if (this.cancelled) return;
+          $("instruction").textContent = "La carte démarre encore. Nouvelle vérification en cours…";
+          this.retriedStatus = true;
+          write().catch(() => this.reader.cancel().catch(()=>{}));
+        },2800);
+      }
       while (true) {
         const reply = await this.line();
         if (startup && !["IDLE","WAIT","READY","ERR LOCKED","ERROR"].includes(reply)) continue;
         if (reply === "KEYPAD READY" || reply === "TOUCH READY") continue;
+        // A delayed first probe can leave one extra idle reply in the stream.
+        if (this.retriedStatus && /^(LOOK|SAVE|FILL) /.test(command)) {
+          this.retriedStatus = false;
+          if (reply === "IDLE") continue;
+        }
         return reply;
       }
     } catch (error) {
       this.broken = true;
       throw error;
     } finally {
+      clearTimeout(retry);
       clearTimeout(timeout);
     }
   }
@@ -279,6 +325,7 @@ async function disconnect(message="") {
   $("intro").hidden = false;
   $("notice").textContent = message;
   online("Déconnecté");
+  progress(1);
   if (previous) {
     if (previous.saving) $("notice").textContent = "Écriture interrompue. Vérifie la fiche sur la carte.";
     previous.cancelled = true;
@@ -291,7 +338,6 @@ async function disconnect(message="") {
 async function ready(current, status) {
   const deadline = Date.now()+150000;
   if (!status) status = await current.send("STATUS");
-  if (current.cancelled) throw new Error("Demande annulée.");
   while (status === "ERR LOCKED" && !current.cancelled && Date.now()<deadline) {
     clearList();
     waitFor("Saisis ton PIN sur l’ESP32, puis reste sur son écran d’accueil.");
@@ -300,9 +346,45 @@ async function ready(current, status) {
     if (!current.cancelled) status = await current.send("STATUS");
   }
   if (current.cancelled) throw new Error("Demande annulée.");
-  if (status !== "IDLE") throw new Error("Reviens au menu principal de la carte avant de réessayer.");
+  if (status === "ERR LOCKED") throw new Error("Délai dépassé. Déverrouille la carte puis reconnecte-la.");
+  if (status !== "IDLE") throw new Error("Un transfert est déjà en cours. Termine-le ou annule-le sur la carte, puis reconnecte-la.");
   online("Connecté");
 }
+const steps = [...$("progress").children];
+const linux = /Linux/.test(navigator.platform) && !/Android/.test(navigator.userAgent);
+let lastPort;
+function progress(completed, failed = false) {
+  steps.forEach((step, index) => {
+    step.className = index < completed ? "done" : failed && index === completed ? "failed" : "";
+  });
+}
+function report(stage, title, advice, error) {
+  progress(stage, true);
+  $("diagnosis").textContent = title;
+  $("advice").textContent = advice;
+  const platform = linux ? "Linux" : "Web Serial";
+  $("technical").textContent = "USB-" + stage + " · " + error.name + " · " + platform;
+  $("report").hidden = false;
+  $("retry").hidden = !lastPort || stage < 2;
+  $("linux").open = linux && stage === 2;
+  $("report").scrollIntoView({block:"nearest"});
+}
+function explain(stage, error) {
+  if (error.name === "SecurityError" || error.name === "NotAllowedError") {
+    report(stage,"Accès USB bloqué", "Ouvre le site directement dans Chrome et vérifie les autorisations de port série du site.", error);
+  } else if (stage === 1) {
+    report(stage,"Aucun port sélectionné", "Choisis USB Serial ou CH340. Si la liste est vide, vérifie le câble et branche la carte directement au PC.",error);
+  } else if (stage === 2) {
+    const help = linux ? " Vérifie aussi les droits Linux ci-dessous." : "";
+    report(stage,"Le système refuse l’ouverture du port", "Ferme les autres onglets Vault, le panneau de l’extension et tout moniteur série." + help,error);
+  } else if (stage === 3) {
+    report(stage,"Port ouvert, aucune réponse reconnue", "Vérifie le port choisi. Rebranche la carte, attends le clavier du PIN puis réessaie.",error);
+  } else {
+    progress(4);
+    $("notice").textContent = error.message;
+  }
+}
+
 let opening = false;
 let detecting = 0;
 let pendingDetection = false;
@@ -313,12 +395,28 @@ async function connect(port) {
   ++detecting;
   $("connect").disabled = true;
   $("notice").textContent = "";
+  $("report").hidden = true;
+  $("linux").open = false;
+  progress(1);
+  let stage = 1;
   let current;
   let opened = false;
   try {
     if (!port) port = await navigator.serial.requestPort();
+    lastPort = port;
+    stage = 2;
+    progress(stage);
     online("Ouverture du port…");
-    await port.open({baudRate:115200});
+    try {
+      await port.open({baudRate:115200});
+    } catch (error) {
+      if (error.name !== "NetworkError") throw error;
+      online("Nouvel essai…");
+      await sleep(850);
+      await port.open({baudRate:115200});
+    }
+    stage = 3;
+    progress(stage);
     opened = true;
     current = new Device(port);
     device = current;
@@ -337,6 +435,9 @@ async function connect(port) {
     await sleep(1600);
     if (current !== device) return;
     const status = await current.send("STATUS",true);
+    if (current !== device) return;
+    stage = 4;
+    progress(stage);
     await ready(current,status);
     if (device === current) {
       show("browse");
@@ -345,12 +446,8 @@ async function connect(port) {
   } catch (error) {
     if (current && device !== current) return;
     if (opened && !current) await port.close().catch(()=>{});
-    let message = "La carte ne répond pas. Vérifie le port et le câble de données, puis rebranche la carte.";
-    if (error.name === "NotFoundError") message = "Sélection annulée.";
-    else if (error.name === "SecurityError") message = "Autorise le port série dans les paramètres du site.";
-    else if (!opened) message = "Port indisponible. Ferme les autres onglets Vault, l’extension et le moniteur série, puis réessaie.";
-    else if (current && !current.broken) message = error.message;
-    await disconnect(message);
+    await disconnect();
+    explain(stage,error);
   } finally {
     opening = false;
     $("connect").disabled = false;
@@ -383,6 +480,7 @@ async function detectPort() {
   }
 }
 $("connect").onclick = () => connect();
+$("retry").onclick = () => connect(lastPort);
 function edit(account) {
   editing = account;
   show("edit");
@@ -504,9 +602,11 @@ document.addEventListener("visibilitychange", () => {
   if (document.hidden && !$("reveal").hidden) show("browse");
 });
 if (!navigator.serial || !subtle) {
+  progress(0,true);
   $("connect").disabled = true;
   $("notice").textContent = "Web Serial est indisponible. Ouvre cette page directement dans Chrome ou Edge sur ordinateur.";
 } else {
+  progress(1);
   navigator.serial.addEventListener("connect", detectPort);
   window.addEventListener("pageshow", detectPort);
   document.addEventListener("visibilitychange", () => {
