@@ -55,6 +55,8 @@ pre {white-space:pre-wrap;overflow-wrap:anywhere;background:#0e1b25;padding:12px
 code,pre {color:#acf2df;font-size:14px}
 #linux {margin-top:14px}
 #retry {margin-top:12px}
+#scan {margin-top:16px;font-size:14px;color:#71e9cb}
+#resume {margin-top:8px}
 </style>
 <header><strong>ESP32 Vault <em>Connect</em></strong><span id="state">Déconnecté</span></header>
 <main>
@@ -66,6 +68,8 @@ code,pre {color:#acf2df;font-size:14px}
 <h1>Ouvre ton coffre USB</h1>
 <p>Branche ton ESP32. La première fois, sélectionne USB Serial ou CH340. Ensuite, ce navigateur reconnaîtra automatiquement le port autorisé.</p>
 <button class="primary" id="connect">Choisir le port USB</button>
+<button id="resume" hidden>Relancer la détection</button>
+<div id="scan" role="status"></div>
 </section>
 <section id="workspace" hidden>
 <div class="row"><h2 id="heading">Mes comptes</h2><button id="close">Déconnecter</button></div>
@@ -294,7 +298,7 @@ function show(view) {
   if (view !== "edit") $("edit").reset();
   clearTimeout(idleTimer);
   if (device && view !== "waiting") {
-    idleTimer = setTimeout(() => disconnect("Session terminée après 90 secondes."),90000);
+    idleTimer = setTimeout(() => pauseDetection("Session terminée après 90 secondes."),90000);
   }
 }
 function waitFor(message,code="") {
@@ -332,7 +336,7 @@ async function disconnect(message="") {
     $("connect").disabled = true;
     try { await previous.close(); } catch {}
     $("connect").disabled = opening;
-    if (!opening && pendingDetection) detectPort();
+
   }
 }
 async function ready(current, status) {
@@ -387,11 +391,41 @@ function explain(stage, error) {
 
 let opening = false;
 let detecting = 0;
-let pendingDetection = false;
+let paused = false;
+let scannedPort;
+let attempts = 0;
+let retryAt = 0;
+let scanning = false;
 
-async function connect(port) {
+function resetDetection() {
+  attempts = 0;
+  retryAt = 0;
+  scannedPort = null;
+}
+
+function pauseDetection(message = "") {
+  paused = true;
+  ++detecting;
+  $("resume").hidden = false;
+  $("scan").textContent = "Détection en pause";
+  return disconnect(message);
+}
+
+function resumeDetection() {
+  paused = false;
+  $("resume").hidden = true;
+  $("scan").textContent = "Recherche de ton ESP32…";
+  resetDetection();
+  return detectPort();
+}
+
+async function connect(port, automatic = false) {
   if (device || opening || $("connect").disabled) return;
   opening = true;
+  paused = false;
+  $("resume").hidden = true;
+  $("scan").textContent = automatic ? "Port CH340 détecté. Connexion…" : "";
+  if (!automatic) resetDetection();
   ++detecting;
   $("connect").disabled = true;
   $("notice").textContent = "";
@@ -404,6 +438,7 @@ async function connect(port) {
   try {
     if (!port) port = await navigator.serial.requestPort();
     lastPort = port;
+    scannedPort = port;
     stage = 2;
     progress(stage);
     online("Ouverture du port…");
@@ -425,7 +460,10 @@ async function connect(port) {
     online("Connexion…");
     waitFor("Démarrage de la carte…");
     current.onDisconnect = () => {
-      if (device === current) disconnect("Carte débranchée. Rebranche-la pour reprendre.");
+      if (device !== current) return;
+      resetDetection();
+      $("scan").textContent = "En attente du branchement…";
+      disconnect("Carte débranchée. Rebranche-la pour reprendre.");
     };
     port.addEventListener("disconnect",current.onDisconnect,{once:true});
     // Some USB bridges assert reset when the port opens.
@@ -436,6 +474,7 @@ async function connect(port) {
     if (current !== device) return;
     const status = await current.send("STATUS",true);
     if (current !== device) return;
+    retryAt = Infinity;
     stage = 4;
     progress(stage);
     await ready(current,status);
@@ -448,21 +487,24 @@ async function connect(port) {
     if (opened && !current) await port.close().catch(()=>{});
     await disconnect();
     explain(stage,error);
+    if (stage === 2 && error.name === "NetworkError" && attempts < 3) {
+      const delay = [3, 6, 12][attempts++];
+      retryAt = Date.now() + delay * 1000;
+      $("scan").textContent = "Port indisponible. Nouvel essai automatique dans " + delay + " s.";
+    } else {
+      retryAt = Infinity;
+      $("scan").textContent = "Rebranche la carte ou choisis le port manuellement.";
+    }
   } finally {
     opening = false;
     $("connect").disabled = false;
-    if (pendingDetection) detectPort();
+
   }
 }
 
 async function detectPort() {
-  if (opening || $("connect").disabled) {
-    pendingDetection = true;
-    return;
-  }
-  pendingDetection = false;
-  if (device) return;
-  if (document.hidden) { pendingDetection = true; return; }
+  if (paused || device || opening || scanning || document.hidden || $("connect").disabled) return;
+  scanning = true;
   const request = ++detecting;
   try {
     const ports = await navigator.serial.getPorts();
@@ -471,14 +513,25 @@ async function detectPort() {
       const info = port.getInfo();
       return info.usbVendorId === 0x1a86 && info.usbProductId === 0x7523;
     });
-    if (matches.length === 1) return connect(matches[0]);
+    if (matches.length === 1) {
+      const port = matches[0];
+      if (scannedPort !== port) resetDetection();
+      if (Date.now() >= retryAt) return connect(port,true);
+      return;
+    }
+    resetDetection();
+    $("scan").textContent = matches.length ? "Choix du port nécessaire" :
+      "Détection active · En attente d’un port CH340 autorisé";
     if (matches.length > 1) {
       $("notice").textContent = "Plusieurs ports CH340 sont autorisés. Choisis celui de ton coffre.";
     }
   } catch {
     if (!device && request === detecting) $("notice").textContent = "Détection indisponible. Choisis le port USB manuellement.";
+  } finally {
+    scanning = false;
   }
 }
+$("resume").onclick = resumeDetection;
 $("connect").onclick = () => connect();
 $("retry").onclick = () => connect(lastPort);
 function edit(account) {
@@ -596,7 +649,7 @@ $("edit").onsubmit = event => {
 $("add").onclick = () => edit(null);
 $("back").onclick = $("hide").onclick = () => { show("browse"); $("notice").textContent = ""; };
 $("cancel").onclick = () => { device.cancelled = true; };
-$("close").onclick = () => disconnect();
+$("close").onclick = () => pauseDetection();
 window.addEventListener("pagehide", () => disconnect());
 document.addEventListener("visibilitychange", () => {
   if (document.hidden && !$("reveal").hidden) show("browse");
@@ -607,10 +660,15 @@ if (!navigator.serial || !subtle) {
   $("notice").textContent = "Web Serial est indisponible. Ouvre cette page directement dans Chrome ou Edge sur ordinateur.";
 } else {
   progress(1);
-  navigator.serial.addEventListener("connect", detectPort);
+  navigator.serial.addEventListener("connect", event => {
+    if (!device && event.target === scannedPort) resetDetection();
+    detectPort();
+  });
+  // Some drivers expose the port after Chrome delivers its USB event.
+  setInterval(detectPort, 2000);
   window.addEventListener("pageshow", detectPort);
   document.addEventListener("visibilitychange", () => {
-    if (!document.hidden && pendingDetection) detectPort();
+    if (!document.hidden) detectPort();
   });
 }
 </script>
