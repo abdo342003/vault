@@ -1,0 +1,457 @@
+<!doctype html>
+<html lang="fr">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; form-action 'none'; base-uri 'none'">
+<title>ESP32 Vault Connect</title>
+<style>
+* {box-sizing:border-box}
+[hidden] {display:none!important}
+body {margin:0;background:#101a24;color:#f2f6fa;font:16px/1.5 system-ui,sans-serif}
+header,main {width:min(92%,760px);margin:auto}
+header,.row {display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap}
+header {padding:26px 0;border-bottom:1px solid #354454}
+header strong {letter-spacing:-.5px;font-size:20px}
+em {color:#71e9cb;font-style:normal}
+main {padding:clamp(28px,8vh,88px) 0}
+section {border:1px solid #354859;background:#192836;border-radius:22px;padding:clamp(20px,5vw,44px)}
+h1,h2,p {margin:0 0 16px}
+h1 {font-size:clamp(30px,5vw,44px);line-height:1.1;letter-spacing:-1.4px}
+h2 {font-size:22px;overflow-wrap:anywhere}
+p,small,details {color:#bdcddc}
+small {font-size:14px}
+button,input {font:inherit;border-radius:10px;padding:12px 16px;border:1px solid #53677c;color:inherit}
+button {font-weight:650;background:#25394c;cursor:pointer}
+button:hover {filter:brightness(1.15)}
+button:disabled {cursor:wait;opacity:.6}
+.primary {background:#71e9cb;color:#092f2c;border-color:transparent}
+input {background:#101a24;width:100%;min-width:0;margin:6px 0 16px}
+:focus-visible {outline:3px solid #f9c772;outline-offset:3px}
+#intro {text-align:center}
+#intro p {max-width:460px;margin:0 auto 26px}
+.chip {position:relative;width:86px;height:100px;border:2px solid #659888;background:#163e40;border-radius:10px;margin:4px auto 37px;box-shadow:0 0 50px #56edbd15}
+.chip:before,.chip:after {content:"";position:absolute;inset:9px 5px;background:repeating-linear-gradient(#d5bc86 0 4px,transparent 4px 10px);width:5px}
+.chip:after {left:auto}
+.chip b {display:block;background:#b5d7cd;color:#1e4440;margin:12px auto;width:50px;border-radius:4px;font:700 21px/46px monospace}
+.chip i {display:block;margin:16px auto;width:28px;height:32px;border:5px solid #8b9fab;background:#101a24;border-radius:5px}
+details {margin-top:26px}
+summary {cursor:pointer}
+article {padding:16px 0;border-bottom:1px solid #354859}
+article strong {overflow-wrap:anywhere;flex:1;min-width:130px}
+#notice {color:#ffda9b;margin:18px 0;overflow-wrap:anywhere}
+#code,#secret {display:block;font:600 30px/1.5 monospace;background:#0e1b25;border-radius:12px;color:#71e9cb;padding:16px;margin-bottom:16px;overflow-wrap:anywhere;white-space:pre-wrap}
+#code {letter-spacing:.12em;text-align:center}
+#results {margin-top:24px}
+#state {font-size:14px;color:#bdcddc}
+#state:before {content:"";display:inline-block;width:9px;height:9px;border-radius:50%;background:currentColor;margin-right:8px}
+#state.online {color:#71e9cb}
+</style>
+<header><strong>ESP32 Vault <em>Connect</em></strong><span id="state">Déconnecté</span></header>
+<main>
+<section id="intro">
+<div class="chip" aria-hidden="true"><b>32</b><i></i></div>
+<h1>Ouvre ton coffre USB</h1>
+<p>Branche ta carte avec un câble de données, puis choisis son port série dans le navigateur.</p>
+<button class="primary" id="connect">Connecter mon coffre</button>
+</section>
+<section id="workspace" hidden>
+<div class="row"><h2 id="heading">Mes comptes</h2><button id="close">Déconnecter</button></div>
+<div id="waiting" hidden>
+<p id="instruction"></p><output id="code" hidden></output>
+<button id="cancel">Annuler la demande</button>
+</div>
+<div id="browse">
+<form id="search" autocomplete="off">
+<label>Site ou domaine exact<input id="domain" placeholder="exemple.fr" required spellcheck="false" autocapitalize="none"></label>
+<button class="primary">Chercher sur la carte</button>
+</form>
+<div id="results" hidden>
+<div class="row"><strong id="count"></strong><button id="add">+ Ajouter un compte</button></div>
+<div id="accounts"></div>
+</div>
+</div>
+<form id="edit" autocomplete="off" hidden>
+<label>Identifiant<input id="username" autocomplete="off"></label>
+<label>Nouveau mot de passe<input id="password" type="password" required autocomplete="new-password"></label>
+<label>Confirmer le mot de passe<input id="repeat" type="password" required autocomplete="new-password"></label>
+<p>Seule la fiche de la carte sera mise à jour.</p>
+<div class="row"><button class="primary">Enregistrer sur la carte</button><button type="button" id="back">Retour</button></div>
+</form>
+<div id="reveal" hidden>
+<p id="owner"></p><output id="secret" dir="ltr"></output>
+<div class="row"><small>Masquage automatique après 10 secondes</small><button id="hide">Masquer</button></div>
+</div>
+</section>
+<div role="status" id="notice"></div>
+<small>Le PIN se saisit uniquement sur la carte. Utilise un ordinateur de confiance.</small>
+<details><summary>La carte n’apparaît pas ?</summary>
+<p>Utilise Chrome ou Edge sur ordinateur. Ferme le panneau de l’extension et les moniteurs série. Vérifie le câble et les droits d’accès au port USB. Sur cette carte, le port peut s’appeler USB Serial ou CH340.</p>
+</details>
+</main>
+<script>
+"use strict";
+const $ = id => document.getElementById(id);
+const encoder = new TextEncoder();
+const utf8 = new TextDecoder("utf-8", {fatal:true});
+const subtle = crypto.subtle;
+const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
+const hex = data => Array.from(new Uint8Array(data), byte => byte.toString(16).padStart(2,"0")).join("");
+function unpack(text, size) {
+  if (text.length !== size * 2 || !/^[a-f0-9]+$/.test(text)) throw new Error("Réponse de la carte invalide.");
+  return Uint8Array.from(text.match(/../g), pair => parseInt(pair,16));
+}
+function decodeField(bytes) {
+  const end = bytes.indexOf(0);
+  if (end < 0) throw new Error("Fiche illisible.");
+  return utf8.decode(bytes.subarray(0,end));
+}
+
+class Device {
+  constructor(port) {
+    this.port = port;
+    this.reader = port.readable.getReader();
+    this.writer = port.writable.getWriter();
+    this.buffer = "";
+    this.decoder = new TextDecoder();
+  }
+  async line() {
+    while (!this.buffer.includes("\n")) {
+      const {value,done} = await this.reader.read();
+      if (done) throw new Error("Carte débranchée.");
+      this.buffer += this.decoder.decode(value,{stream:true});
+      if (this.buffer.length > 4096) throw new Error("Port série incompatible.");
+    }
+    const end = this.buffer.indexOf("\n");
+    const result = this.buffer.slice(0,end).trim();
+    this.buffer = this.buffer.slice(end+1);
+    return result;
+  }
+  async send(command, startup=false) {
+    const timeout = setTimeout(() => {
+      this.reader.cancel().catch(()=>{});
+      this.writer.abort().catch(()=>{});
+    },12000);
+    try {
+      await this.writer.write(encoder.encode("CSV " + command + "\n"));
+      while (true) {
+        const reply = await this.line();
+        if (startup && !["IDLE","WAIT","READY","ERR LOCKED","ERROR"].includes(reply)) continue;
+        if (reply === "KEYPAD READY" || reply === "TOUCH READY") continue;
+        return reply;
+      }
+    } catch (error) {
+      this.broken = true;
+      throw error;
+    } finally {
+      clearTimeout(timeout);
+    }
+  }
+  async close() {
+    await this.reader.cancel().catch(()=>{});
+    if (this.pending && !this.saving) {
+      await this.writer.write(encoder.encode("CSV CANCEL\n")).catch(()=>{});
+    }
+    this.reader.releaseLock();
+    this.writer.releaseLock();
+    await this.port.close().catch(()=>{});
+  }
+}
+
+// Match the two SHA-256 ConcatKDF blocks used by the firmware.
+async function establish(device, action, host, slot) {
+  const curve = {name:"ECDH", namedCurve:"P-256"};
+  const pair = await subtle.generateKey(curve,false,["deriveBits"]);
+  const local = new Uint8Array(await subtle.exportKey("raw",pair.publicKey));
+  const number = slot < 0 ? "--" : slot.toString(16).padStart(2,"0");
+  const suffix = action === "LOOK" ? host : number + " " + host;
+  if (device.cancelled) throw new Error("Demande annulée.");
+  const reply = await device.send(action + " " + hex(local) + " " + suffix);
+  if (reply === "ERR LOCKED") throw new Error("Déverrouille la carte et relance la demande.");
+  if (!reply.startsWith("KEY ")) throw new Error("Reviens à l’accueil de la carte et réessaie.");
+  device.pending = true;
+  const remote = unpack(reply.slice(4),65);
+  const peer = await subtle.importKey("raw",remote,curve,false,[]);
+  const block = new Uint8Array(166);
+  block.set(new Uint8Array(await subtle.deriveBits({name:"ECDH",public:peer},pair.privateKey,256)),4);
+  block.set(local,36);
+  block.set(remote,101);
+  async function derive(index, algorithm, usages) {
+    block[3] = index;
+    const bytes = new Uint8Array(await subtle.digest("SHA-256",block));
+    try { return await subtle.importKey("raw",bytes,algorithm,false,usages); }
+    finally { bytes.fill(0); }
+  }
+  try {
+    const aes = await derive(1,"AES-GCM",["encrypt","decrypt"]);
+    const mac = await derive(2,{name:"HMAC",hash:"SHA-256"},["sign","verify"]);
+    const purpose = action === "LOOK" ? "lookup:" + host : action.toLowerCase() + ":" + slot + ":" + host;
+    const code = hex(await subtle.sign("HMAC",mac,encoder.encode(purpose))).slice(0,8);
+    return {aes,mac,code};
+  } finally { block.fill(0); }
+}
+function parameters(host, type, index) {
+  const iv = new Uint8Array(12);
+  iv[0] = type;
+  iv[10] = index >> 8;
+  iv[11] = index & 255;
+  return {name:"AES-GCM",iv,additionalData:encoder.encode(host)};
+}
+async function transfer(device, action, host, slot, packet) {
+  const {aes,mac,code} = await establish(device,action,host,slot);
+  if (device.cancelled) throw new Error("Demande annulée.");
+  const operation = {LOOK:"Consulter les identifiants", FILL:"Afficher le mot de passe", SAVE:"Enregistrer la fiche"}[action];
+  const ref = slot < 0 ? "" : " · #" + String(slot+1).padStart(3,"0");
+  waitFor(operation + ref + " · " + host + ". Compare le site et le code sur les deux écrans avant de toucher Autoriser.",code);
+  const accounts = [];
+  const deadline = Date.now()+58000;
+  while (Date.now()<deadline && !device.cancelled) {
+    const result = await device.send(packet ? "STATUS" : "NEXT");
+    if (device.cancelled) break;
+    if (result === "WAIT") { await sleep(200); continue; }
+    if (["STOP","IDLE","ERR LOCKED"].includes(result)) throw new Error("Demande annulée ou carte verrouillée.");
+    if (packet) {
+      if (result !== "READY") throw new Error("Enregistrement refusé.");
+      const data = await subtle.encrypt(parameters(host,3,slot < 0 ? 256 : slot),aes,packet);
+      if (device.cancelled) break;
+      $("cancel").hidden = true;
+      device.saving = true;
+      const receipt = await device.send(hex(data));
+      const match = /^0 ([A-Z]+) ([a-f0-9]{64})$/.exec(receipt);
+      if (!match || !await subtle.verify("HMAC",mac,unpack(match[2],32),encoder.encode("0 "+match[1]))) {
+        throw new Error("Écriture non confirmée. Vérifie la fiche sur la carte.");
+      }
+      device.pending = false;
+      return match[1];
+    }
+    const fill = action === "FILL";
+    const params = parameters(host,fill ? 2 : 1,fill ? slot : accounts.length);
+    const plain = new Uint8Array(await subtle.decrypt(params,aes,unpack(result,fill ? 176 : 146)));
+    try {
+      if (fill) { device.pending = false; return decodeField(plain); }
+      if (plain[0] === 0) { device.pending = false; return accounts; }
+      if (plain[0] !== 1 || accounts.length >= 256) throw new Error("Liste invalide.");
+      accounts.push({slot:plain[1],name:decodeField(plain.subarray(2))});
+    } finally { plain.fill(0); }
+  }
+  throw new Error("Demande annulée ou délai dépassé.");
+}
+
+let device, domain, editing, hideTimer, idleTimer;
+function show(view) {
+  for (const id of ["waiting","browse","edit","reveal"]) $(id).hidden = id !== view;
+  $("heading").textContent = view === "browse" ? "Mes comptes" : domain || "Connexion USB";
+  $("secret").textContent = "";
+  $("owner").textContent = "";
+  $("code").textContent = "";
+  clearTimeout(hideTimer);
+  if (view !== "edit") $("edit").reset();
+  clearTimeout(idleTimer);
+  if (device && view !== "waiting") {
+    idleTimer = setTimeout(() => disconnect("Session terminée après 90 secondes."),90000);
+  }
+}
+function waitFor(message,code="") {
+  show("waiting");
+  $("instruction").textContent = message;
+  $("code").hidden = !code;
+  $("code").textContent = code;
+  $("cancel").hidden = !device?.busy;
+}
+function clearList() {
+  $("accounts").replaceChildren();
+  $("results").hidden = true;
+  $("count").textContent = "";
+  editing = null;
+}
+function online(state) {
+  $("state").textContent = state;
+  $("state").classList.toggle("online", Boolean(device));
+}
+async function disconnect(message="") {
+  const previous = device;
+  device = null;
+  domain = "";
+  $("domain").value = "";
+  clearList();
+  show("browse");
+  $("workspace").hidden = true;
+  $("intro").hidden = false;
+  $("notice").textContent = message;
+  online("Déconnecté");
+  if (previous) {
+    if (previous.saving) $("notice").textContent = "Écriture interrompue. Vérifie la fiche sur la carte.";
+    previous.cancelled = true;
+    $("connect").disabled = true;
+    try { await previous.close(); } catch {}
+    $("connect").disabled = false;
+  }
+}
+async function ready(current, status) {
+  const deadline = Date.now()+150000;
+  if (!status) status = await current.send("STATUS");
+  while (status === "ERR LOCKED" && !current.cancelled && Date.now()<deadline) {
+    clearList();
+    waitFor("Saisis ton PIN sur l’ESP32, puis reste sur son écran d’accueil.");
+    online("Carte verrouillée");
+    await sleep(500);
+    if (!current.cancelled) status = await current.send("STATUS");
+  }
+  if (current.cancelled) throw new Error("Demande annulée.");
+  if (status !== "IDLE") throw new Error("Reviens au menu principal de la carte avant de réessayer.");
+  online("Connecté");
+}
+$("connect").onclick = async () => {
+  $("connect").disabled = true;
+  $("notice").textContent = "";
+  let port;
+  try {
+    port = await navigator.serial.requestPort();
+    await port.open({baudRate:115200});
+    const current = new Device(port);
+    device = current;
+    $("intro").hidden = true;
+    $("workspace").hidden = false;
+    online("Connexion…");
+    waitFor("Démarrage de la carte…");
+    port.addEventListener("disconnect", () => {
+      if (device === current) disconnect("Carte débranchée.");
+    },{once:true});
+    await sleep(1600);
+    if (device !== current) return;
+    if (current.cancelled) return disconnect("Connexion annulée.");
+    const status = await current.send("STATUS",true);
+    await ready(current,status);
+    if (device === current) { show("browse"); $("domain").focus(); }
+  } catch (error) {
+    if (port && device?.port !== port && $("intro").hidden) return;
+    if (port && !device) await port.close().catch(()=>{});
+    await disconnect(error.name === "NotFoundError" ? "Sélection annulée." :
+      "Connexion interrompue. Vérifie le port USB et reviens à l’accueil de la carte.");
+  } finally { $("connect").disabled = false; }
+};
+function edit(account) {
+  editing = account;
+  show("edit");
+  $("notice").textContent = "";
+  $("username").readOnly = Boolean(account);
+  $("username").value = account?.name || "";
+  $(account ? "password" : "username").focus();
+}
+function renderList(list) {
+  clearList();
+  $("results").hidden = false;
+  $("count").textContent = list.length ? list.length + (list.length === 1 ? " compte" : " comptes") : "Aucun compte pour ce domaine";
+  for (const account of list) {
+    const row = document.createElement("article");
+    row.className = "row";
+    const name = document.createElement("strong");
+    name.textContent = "#" + String(account.slot+1).padStart(3,"0") + " · " + (account.name || "Sans identifiant");
+    row.append(name);
+    for (const label of ["Afficher","Modifier"]) {
+      const button = document.createElement("button");
+      button.textContent = label;
+      button.onclick = () => label === "Afficher" ? run("FILL",account) : edit(account);
+      row.append(button);
+    }
+    $("accounts").append(row);
+  }
+}
+async function run(action,account=null,packet=null) {
+  const current = device;
+  if (!current || current.busy) return;
+  current.busy = true;
+  current.cancelled = false;
+  $("notice").textContent = "";
+  waitFor("Connexion au coffre…");
+  try {
+    await ready(current);
+    if (current !== device || current.cancelled) return;
+    const result = await transfer(current,action,domain,account?.slot ?? -1,packet);
+    if (current !== device || current.cancelled) return;
+    show("browse");
+    if (action === "LOOK") renderList(result);
+    if (action === "FILL") {
+      if (document.hidden) throw new Error("Reviens sur cette page et relance l’affichage.");
+      show("reveal");
+      $("owner").textContent = account.name;
+      $("secret").textContent = result;
+      hideTimer = setTimeout(() => show("browse"),10000);
+    }
+    if (action === "SAVE") {
+      clearList();
+      const messages = {ADDED:"Compte ajouté.", UPDATED:"Fiche mise à jour.", SAME:"Fiche déjà à jour.",
+        CONFLICT:"Ce compte existe déjà. Choisis Modifier.", FULL:"Le coffre est plein."};
+      $("notice").textContent = messages[result] || "Écriture non confirmée. Vérifie la carte.";
+    }
+  } catch (error) {
+    if (current !== device) return;
+    if (current.broken || error.name === "NetworkError") {
+      await disconnect("Liaison USB interrompue. Vérifie la carte avant de réessayer.");
+      return;
+    }
+    show("browse");
+    $("notice").textContent = error.name === "Error" ? error.message : "Impossible de vérifier la réponse. Relance la consultation.";
+  } finally {
+    packet?.fill(0);
+    if (current.pending && current === device) {
+      try { await current.send("CANCEL"); } catch { await disconnect("Connexion perdue."); }
+      current.pending = false;
+    }
+    if (current === device && current.cancelled) {
+      show("browse");
+      $("notice").textContent = "Demande annulée.";
+    }
+    current.saving = false;
+    current.busy = false;
+  }
+}
+$("domain").oninput = clearList;
+$("search").onsubmit = event => {
+  event.preventDefault();
+  try {
+    const input = $("domain").value.trim();
+    const url = new URL(input.includes("://") ? input : "https://"+input);
+    if (url.protocol !== "https:" || url.port || url.username || url.password ||
+        url.hostname.length > 95 || !/^[a-z0-9-]+(?:\.[a-z0-9-]+)*$/.test(url.hostname)) throw new Error();
+    domain = url.hostname;
+    $("domain").value = domain;
+    clearList();
+    run("LOOK");
+  } catch { $("notice").textContent = "Saisis un domaine ou une adresse HTTPS valide."; }
+};
+$("edit").onsubmit = event => {
+  event.preventDefault();
+  const name = $("username").value;
+  const password = $("password").value;
+  if (password !== $("repeat").value) {
+    $("notice").textContent = "Les deux mots de passe diffèrent.";
+    return;
+  }
+  const user = encoder.encode(name);
+  const secret = encoder.encode(password);
+  try {
+    if ((!editing && !name.trim()) || user.length > 127 || secret.length > 159 || user.includes(0) || secret.includes(0)) {
+      $("notice").textContent = "Vérifie l’identifiant (127 octets maximum) et le mot de passe (159 octets maximum).";
+      return;
+    }
+    const packet = new Uint8Array(384);
+    packet.set(encoder.encode(domain));
+    packet.set(user,96);
+    packet.set(secret,224);
+    run("SAVE",editing,packet);
+  } finally { user.fill(0); secret.fill(0); }
+};
+$("add").onclick = () => edit(null);
+$("back").onclick = $("hide").onclick = () => { show("browse"); $("notice").textContent = ""; };
+$("cancel").onclick = () => { device.cancelled = true; };
+$("close").onclick = () => disconnect();
+window.addEventListener("pagehide", () => disconnect());
+document.addEventListener("visibilitychange", () => {
+  if (document.hidden && !$("reveal").hidden) show("browse");
+});
+if (!navigator.serial || !subtle) {
+  $("connect").disabled = true;
+  $("notice").textContent = "Web Serial est indisponible. Ouvre ce fichier dans Chrome ou Edge sur ordinateur.";
+}
+</script>
+</html>
